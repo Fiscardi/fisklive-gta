@@ -38,6 +38,23 @@ public class FiskLiveGTA : Script
     private List<(Prop prop, float velocityZ, DateTime spawnedAt, bool landed, bool hitPlayer, float landingZ)> _fallingBalls
         = new List<(Prop, float, DateTime, bool, bool, float)>();
     private List<(Vehicle vehicle, DateTime spawnedAt)> _activeRainCars = new List<(Vehicle, DateTime)>();
+
+    // Horario en que deberia terminar la lluvia de vehiculos. Cada vez que
+    // se dispara de nuevo mientras ya esta activa, se SUMA tiempo a esto
+    // en vez de reiniciar, para que varios regalos seguidos extiendan la
+    // duracion total en lugar de superponerse nomas.
+    private DateTime? _carRainEndTime = null;
+    private DateTime _nextCarRainSpawnAt = DateTime.MinValue;
+    private const float CarRainInterval = 0.6f;
+
+    // ---------- Efectos rapidos (turbo, estatua, camara lenta, hora, plata) ----------
+    // Estatua y camara lenta usan un horario de fin propio (igual que la
+    // lluvia de vehiculos) en vez de _scheduledActions, asi la limpieza
+    // automatica del Monte Chiliad no los deja trabados a medias.
+    private DateTime? _statueEndTime = null;
+    private Entity _statueEntity = null;
+    private DateTime? _slowMoEndTime = null;
+    private const float SlowMotionScale = 0.4f; // 1.0 = normal; el juego no acepta mas de 1.0
     private List<Ped> _activeHostilePeds = new List<Ped>(); // enemigos de caos + monos, para poder borrarlos de una
 
     // Lista aparte solo para los monos: los "animales" del juego tienen
@@ -56,38 +73,14 @@ public class FiskLiveGTA : Script
     private Vector3 _blackHoleCenter;
     private DateTime _blackHoleStartedAt;
     private float _blackHoleDurationSeconds;
-    private const float BlackHolePullRadius = 45f;
-    private const float BlackHoleKillRadius = 2.8f;
-
-    // ---- Caida libre sin paracaidas ----
-    private bool _freeFallActive;
-    private bool _freeFallMercy;
-    private bool _freeFallMercyUsed;
-    private DateTime _freeFallStartedAt;
-
-    // ---- Terremoto ----
-    private bool _quakeActive;
-    private DateTime _quakeEndsAt;
-    private DateTime _quakeNextPulse;
-
-    // ---- Tornado ----
-    private bool _tornadoActive;
-    private Vector3 _tornadoCenter;
-    private DateTime _tornadoStartedAt;
-    private float _tornadoDurationSeconds;
-    private const float TornadoRadius = 38f;
-
-    private readonly Random _fxRandom = new Random();
+    private const float BlackHolePullRadius = 30f;
+    private const float BlackHoleKillRadius = 2.0f;
 
     // Sistema generico de "hace esto dentro de X segundos" - lo usamos para
     // que efectos como la neblina o el apocalipsis se reviertan solos.
     private List<(DateTime fireAt, Action action)> _scheduledActions = new List<(DateTime, Action)>();
     private bool _blindingFogActive;
-
-    // Apocalipsis: hasta cuando dura, para que sobreviva a la muerte del
-    // jugador (y a la limpieza automatica del desafio del Chiliad).
-    private DateTime _apocalypseEndsAt = DateTime.MinValue;
-    private bool _apocalypseWasDead;
+    private bool _apocalypseActive;
 
     private void ScheduleIn(float seconds, Action action)
     {
@@ -248,49 +241,29 @@ public class FiskLiveGTA : Script
             }
         }
 
-        if (_freeFallActive)
-        {
-            try { UpdateFreeFall(); }
-            catch (Exception ex)
-            {
-                GTA.UI.Notification.PostTicker("~r~Error en caida libre:~w~ " + ex.Message, false);
-                _freeFallActive = false;
-            }
-        }
-
-        if (_quakeActive)
-        {
-            try { UpdateEarthquake(); }
-            catch (Exception ex)
-            {
-                GTA.UI.Notification.PostTicker("~r~Error en terremoto:~w~ " + ex.Message, false);
-                StopEarthquake();
-            }
-        }
-
-        if (_tornadoActive)
-        {
-            try { UpdateTornado(); }
-            catch (Exception ex)
-            {
-                GTA.UI.Notification.PostTicker("~r~Error en tornado:~w~ " + ex.Message, false);
-                _tornadoActive = false;
-            }
-        }
-
         if (_activeRainCars.Count > 0)
         {
             CleanupRainCars();
         }
 
+        if (_carRainEndTime.HasValue)
+        {
+            UpdateCarRain();
+        }
+
+        if (_statueEndTime.HasValue)
+        {
+            UpdateStatue();
+        }
+
+        if (_slowMoEndTime.HasValue)
+        {
+            UpdateSlowMotion();
+        }
+
         if (_scheduledActions.Count > 0)
         {
             ProcessScheduledActions();
-        }
-
-        if (DateTime.Now < _apocalypseEndsAt)
-        {
-            UpdateApocalypseRespawn();
         }
 
         if (_blindingFogActive)
@@ -366,36 +339,28 @@ public class FiskLiveGTA : Script
                 StartBlackHole(ExtractInt(json, "seconds", 8));
                 break;
 
-            case "bazooka_thug":
-                SpawnBazookaThugs(ExtractInt(json, "count", 1));
-                break;
-
-            case "free_fall":
-                StartFreeFall(ExtractInt(json, "mercy", 0) == 1);
-                break;
-
-            case "earthquake":
-                StartEarthquake(ExtractInt(json, "seconds", 12));
-                break;
-
-            case "tornado":
-                StartTornado(ExtractInt(json, "seconds", 20));
-                break;
-
-            case "delete_vehicle":
-                DeleteVehicle(ExtractInt(json, "radius", 0));
-                break;
-
-            case "remove_wheels":
-                RemoveWheels();
-                break;
-
-            case "disarm":
-                Disarm(ExtractValue(json, "target") ?? "player");
-                break;
-
             case "car_rain":
                 CarRain(ExtractInt(json, "seconds", 10));
+                break;
+
+            case "turbo":
+                Turbo(ExtractInt(json, "power", 25));
+                break;
+
+            case "statue":
+                Statue(ExtractInt(json, "seconds", 4));
+                break;
+
+            case "slow_motion":
+                SlowMotion(ExtractInt(json, "seconds", 8));
+                break;
+
+            case "time_of_day":
+                SetTimeOfDay(ExtractValue(json, "time") ?? "NIGHT");
+                break;
+
+            case "money_rain":
+                MoneyRain(ExtractInt(json, "amount", 5000));
                 break;
 
             case "break_vehicle":
@@ -696,10 +661,10 @@ public class FiskLiveGTA : Script
 
         Ped player = Game.Player.Character;
 
-        // Lo ubicamos directo ARRIBA del jugador (no enfrente): se ve mas
-        // intimidante abrirse justo sobre su cabeza, y tira todo hacia
-        // arriba en vez de hacia un costado, que da mas espectaculo.
-        _blackHoleCenter = player.Position + new Vector3(0f, 0f, 8f);
+        // Lo ubicamos un poco enfrente y a la altura de la cabeza del
+        // jugador: se ve bien y da un segundo para reaccionar antes de
+        // que la succion empiece a jalar fuerte.
+        _blackHoleCenter = player.Position + player.ForwardVector * 6f + new Vector3(0f, 0f, 1.2f);
         _blackHoleStartedAt = DateTime.Now;
         _blackHoleDurationSeconds = Math.Max(3, seconds);
         _blackHoleActive = true;
@@ -722,21 +687,19 @@ public class FiskLiveGTA : Script
         // "Agujero" dibujado como marcador nativo (no depende de ningun
         // asset de particulas externo, asi que no se rompe entre versiones
         // del juego): una esfera negra que pulsa y va creciendo.
-        float growth = 1f + (float)(elapsed / _blackHoleDurationSeconds) * 1.8f;
-        float pulse = 1.0f + 0.22f * (float)Math.Sin(elapsed * 7.0);
+        float growth = 1f + (float)(elapsed / _blackHoleDurationSeconds);
+        float pulse = 1.0f + 0.15f * (float)Math.Sin(elapsed * 6.0);
         World.DrawMarker(
             MarkerType.DebugSphere,
             _blackHoleCenter,
             Vector3.Zero,
             Vector3.Zero,
-            new Vector3(2.6f, 2.6f, 2.6f) * growth * pulse,
-            Color.FromArgb(245, 8, 6, 14));
+            new Vector3(1.6f, 1.6f, 1.6f) * growth * pulse,
+            Color.FromArgb(235, 8, 6, 14));
 
         // La succion se hace mas fuerte con el tiempo, para que se sienta
         // que el agujero "crece" y cada vez es mas dificil escapar de el.
-        // Base y crecimiento mas altos que antes: ahora pega fuerte desde
-        // el primer segundo, no de a poco.
-        float pullStrength = 14f + (float)elapsed * 3f;
+        float pullStrength = 6f + (float)elapsed * 1.5f;
 
         PullEntityToward(player, pullStrength);
         if (player.Position.DistanceTo(_blackHoleCenter) < BlackHoleKillRadius)
@@ -786,357 +749,11 @@ public class FiskLiveGTA : Script
         Vector3 center = _blackHoleCenter;
 
         // Explosion grande en el centro: todo lo que quedo atrapado cerca
-        // sale disparado, como si el colapso lo escupiera. Subida de
-        // escala (2.2 -> 4.5) para que se sienta como el final de algo
-        // realmente potente, no una explosion mas.
-        Function.Call(Hash.ADD_EXPLOSION, center.X, center.Y, center.Z, 2, 4.5f, true, false, 1.0f);
+        // sale disparado, como si el colapso lo escupiera.
+        Function.Call(Hash.ADD_EXPLOSION, center.X, center.Y, center.Z, 2, 2.2f, true, false, 1.0f);
 
         GTA.UI.Notification.PostTicker("~p~El agujero negro colapsó~w~", false);
         _blackHoleActive = false;
-    }
-
-
-    // ---------- Matón con bazooka ----------
-
-    private void SpawnBazookaThugs(int count)
-    {
-        Ped player = Game.Player.Character;
-        int spawned = 0;
-
-        for (int i = 0; i < count; i++)
-        {
-            Model model = new Model("g_m_y_ballasout_01");
-            model.Request(500);
-            if (!model.IsLoaded) continue;
-
-            // Aparece lejos (18-26 m) y en cualquier direccion: con el
-            // bazooka necesita distancia para apuntar y no matarse solo.
-            double angle = _fxRandom.NextDouble() * Math.PI * 2.0;
-            float dist = 18f + (float)_fxRandom.NextDouble() * 8f;
-            Vector3 pos = player.Position + new Vector3((float)Math.Cos(angle) * dist, (float)Math.Sin(angle) * dist, 0f);
-
-            Ped thug = World.CreatePed(model, pos);
-            if (thug != null)
-            {
-                // Pocas balas a proposito (3 cohetes) y punteria media:
-                // asusta y puede lastimar, pero no es una condena segura.
-                thug.Weapons.Give(WeaponHash.RPG, 3, true, true);
-                thug.Weapons.Select(WeaponHash.RPG, true);
-                thug.Health = thug.MaxHealth;
-                Function.Call(Hash.SET_PED_ACCURACY, thug, 35);
-                Function.Call(Hash.SET_PED_FLEE_ATTRIBUTES, thug, 0, false);
-                Function.Call(Hash.SET_PED_COMBAT_ATTRIBUTES, thug, 46, true);
-                Function.Call(Hash.SET_PED_AS_ENEMY, thug, true);
-                Function.Call(Hash.TASK_COMBAT_PED, thug, player, 0, 16);
-                _activeHostilePeds.Add(thug);
-                spawned++;
-            }
-            model.MarkAsNoLongerNeeded();
-        }
-
-        if (spawned > 0)
-            GTA.UI.Notification.PostTicker("~r~¡Un matón con bazooka te encontró!~w~", false);
-    }
-
-    // ---------- Caida libre sin paracaidas ----------
-
-    private void StartFreeFall(bool mercy)
-    {
-        if (_freeFallActive) return;
-
-        Ped player = Game.Player.Character;
-
-        // Si esta en un vehiculo, lo sacamos de ahi antes de subirlo.
-        Function.Call(Hash.CLEAR_PED_TASKS_IMMEDIATELY, player);
-
-        Vector3 p = player.Position;
-        player.Position = new Vector3(p.X, p.Y, p.Z + 900f);
-        if (player.Weapons.HasWeapon(WeaponHash.Parachute)) player.Weapons.Remove(WeaponHash.Parachute);
-        Function.Call(Hash.TASK_SKY_DIVE, player, true);
-
-        _freeFallActive = true;
-        _freeFallMercy = mercy;
-        _freeFallMercyUsed = false;
-        _freeFallStartedAt = DateTime.Now;
-
-        GTA.UI.Notification.PostTicker(mercy
-            ? "~o~¡Caída libre! ~w~(el paracaídas aparece cerca del piso)"
-            : "~r~¡Caída libre SIN paracaídas!~w~", false);
-    }
-
-    private void UpdateFreeFall()
-    {
-        Ped player = Game.Player.Character;
-        double elapsed = (DateTime.Now - _freeFallStartedAt).TotalSeconds;
-
-        if (player.IsDead || elapsed > 75 || (elapsed > 4 && player.HeightAboveGround < 2f))
-        {
-            _freeFallActive = false;
-            return;
-        }
-
-        if (!_freeFallMercyUsed)
-        {
-            // El juego puede volver a darle el paracaidas: lo sacamos cada tick.
-            if (player.Weapons.HasWeapon(WeaponHash.Parachute)) player.Weapons.Remove(WeaponHash.Parachute);
-
-            if (_freeFallMercy && elapsed > 5 && player.HeightAboveGround < 180f)
-            {
-                player.Weapons.Give(WeaponHash.Parachute, 1, true, true);
-                Function.Call(Hash.FORCE_PED_TO_OPEN_PARACHUTE, player);
-                _freeFallMercyUsed = true;
-                GTA.UI.Notification.PostTicker("~g~¡Se abrió el paracaídas!~w~", false);
-            }
-        }
-    }
-
-    // ---------- Terremoto ----------
-
-    private void StartEarthquake(int seconds)
-    {
-        if (_quakeActive)
-        {
-            GTA.UI.Notification.PostTicker("~y~Ya hay un terremoto en curso~w~", false);
-            return;
-        }
-
-        _quakeActive = true;
-        _quakeEndsAt = DateTime.Now.AddSeconds(Math.Max(4, seconds));
-        _quakeNextPulse = DateTime.Now;
-        Function.Call(Hash.SHAKE_GAMEPLAY_CAM, "ROAD_VIBRATION_SHAKE", 1.6f);
-
-        GTA.UI.Notification.PostTicker("~r~¡TERREMOTO!~w~", false);
-    }
-
-    private void StopEarthquake()
-    {
-        _quakeActive = false;
-        Function.Call(Hash.STOP_GAMEPLAY_CAM_SHAKING, true);
-    }
-
-    private void UpdateEarthquake()
-    {
-        if (DateTime.Now >= _quakeEndsAt)
-        {
-            StopEarthquake();
-            GTA.UI.Notification.PostTicker("~g~El terremoto terminó~w~", false);
-            return;
-        }
-
-        if (DateTime.Now < _quakeNextPulse) return;
-        _quakeNextPulse = DateTime.Now.AddMilliseconds(450);
-
-        Ped player = Game.Player.Character;
-
-        // Los autos pegan saltos para cualquier lado.
-        foreach (Vehicle v in World.GetNearbyVehicles(player.Position, 60f))
-        {
-            if (v == null || !v.Exists()) continue;
-            float fx = ((float)_fxRandom.NextDouble() - 0.5f) * 5f;
-            float fy = ((float)_fxRandom.NextDouble() - 0.5f) * 5f;
-            float fz = 3f + (float)_fxRandom.NextDouble() * 4f;
-            Function.Call(Hash.APPLY_FORCE_TO_ENTITY, v.Handle, 1, fx, fy, fz,
-                0f, 0f, 0f, 0, false, true, true, false, true);
-        }
-
-        // La gente se cae al piso.
-        foreach (Ped ped in World.GetNearbyPeds(player.Position, 50f))
-        {
-            if (ped == null || !ped.Exists() || ped == player || ped.IsInVehicle()) continue;
-            Function.Call(Hash.SET_PED_TO_RAGDOLL, ped, 1500, 1500, 0, 1, 1, 0);
-        }
-
-        // Y el jugador tropieza de vez en cuando (no en cada pulso, asi puede pararse).
-        if (!player.IsInVehicle() && _fxRandom.NextDouble() < 0.15)
-        {
-            Function.Call(Hash.SET_PED_TO_RAGDOLL, player, 1200, 1200, 0, 1, 1, 0);
-        }
-    }
-
-    // ---------- Tornado ----------
-
-    private float GroundZ(float x, float y, float refZ)
-    {
-        float g = World.GetGroundHeight(new Vector3(x, y, refZ + 100f));
-        return g > -50f ? g : refZ - 1f;
-    }
-
-    private void StartTornado(int seconds)
-    {
-        if (_tornadoActive)
-        {
-            GTA.UI.Notification.PostTicker("~y~Ya hay un tornado activo~w~", false);
-            return;
-        }
-
-        Ped player = Game.Player.Character;
-        double angle = _fxRandom.NextDouble() * Math.PI * 2.0;
-        float x = player.Position.X + (float)Math.Cos(angle) * 40f;
-        float y = player.Position.Y + (float)Math.Sin(angle) * 40f;
-
-        _tornadoCenter = new Vector3(x, y, GroundZ(x, y, player.Position.Z));
-        _tornadoStartedAt = DateTime.Now;
-        _tornadoDurationSeconds = Math.Max(6, seconds);
-        _tornadoActive = true;
-
-        GTA.UI.Notification.PostTicker("~r~¡TORNADO!~w~ Viene hacia vos.", false);
-    }
-
-    private void UpdateTornado()
-    {
-        double elapsed = (DateTime.Now - _tornadoStartedAt).TotalSeconds;
-        if (elapsed >= _tornadoDurationSeconds)
-        {
-            _tornadoActive = false;
-            GTA.UI.Notification.PostTicker("~g~El tornado se disipó~w~", false);
-            return;
-        }
-
-        Ped player = Game.Player.Character;
-        float dt = Game.LastFrameTime;
-
-        // Se mueve lento hacia el jugador (3.5 m/s): se puede escapar corriendo
-        // en auto, pero a pie es dificil.
-        Vector3 toPlayer = player.Position - _tornadoCenter;
-        toPlayer.Z = 0f;
-        float flat = toPlayer.Length();
-        if (flat > 1f)
-        {
-            Vector3 step = toPlayer / flat * 3.5f * dt;
-            float nx = _tornadoCenter.X + step.X;
-            float ny = _tornadoCenter.Y + step.Y;
-            _tornadoCenter = new Vector3(nx, ny, GroundZ(nx, ny, player.Position.Z));
-        }
-
-        // Visual: capas de cilindros grises que se ensanchan con la altura
-        // y giran un poco, para dar forma de embudo.
-        for (int i = 0; i < 7; i++)
-        {
-            float h = i * 8f;
-            float diameter = 6f + i * 4.5f;
-            float swirl = (float)(elapsed * 3.0 + i * 0.7);
-            Vector3 pos = _tornadoCenter + new Vector3((float)Math.Cos(swirl) * i * 0.9f, (float)Math.Sin(swirl) * i * 0.9f, h + 4f);
-            World.DrawMarker(MarkerType.VerticalCylinder, pos, Vector3.Zero, Vector3.Zero,
-                new Vector3(diameter, diameter, 9f), Color.FromArgb(110, 95, 95, 100));
-        }
-
-        // Fuerzas: giran alrededor, se acercan al centro y suben.
-        if (!player.IsInVehicle()) ApplyTornadoForce(player, true);
-
-        foreach (Vehicle v in World.GetNearbyVehicles(_tornadoCenter, TornadoRadius))
-        {
-            if (v == null || !v.Exists()) continue;
-            ApplyTornadoForce(v, false);
-        }
-
-        foreach (Ped ped in World.GetNearbyPeds(_tornadoCenter, TornadoRadius))
-        {
-            if (ped == null || !ped.Exists() || ped == player || ped.IsInVehicle()) continue;
-            ApplyTornadoForce(ped, true);
-        }
-    }
-
-    private void ApplyTornadoForce(Entity entity, bool ragdollIfPed)
-    {
-        Vector3 toCenter = _tornadoCenter - entity.Position;
-        toCenter.Z = 0f;
-        float dist = toCenter.Length();
-        if (dist < 0.5f || dist > TornadoRadius) return;
-
-        float f = 1f - dist / TornadoRadius;   // 0 afuera .. 1 en el centro
-        Vector3 inward = toCenter / dist;
-        Vector3 tangent = new Vector3(-inward.Y, inward.X, 0f);
-
-        if (ragdollIfPed && f > 0.25f)
-        {
-            Function.Call(Hash.SET_PED_TO_RAGDOLL, entity.Handle, 1500, 1500, 0, 1, 1, 0);
-        }
-
-        float fx = tangent.X * 22f * f + inward.X * 9f * f;
-        float fy = tangent.Y * 22f * f + inward.Y * 9f * f;
-        float fz = 4f + 16f * f;
-
-        Function.Call(Hash.APPLY_FORCE_TO_ENTITY, entity.Handle, 3, fx, fy, fz,
-            0f, 0f, 0f, 0, false, true, true, false, true);
-    }
-
-    // ---------- Borrar vehiculo / sacar ruedas / desarmar ----------
-
-    private Vehicle FindTargetVehicle()
-    {
-        Ped player = Game.Player.Character;
-        if (player.IsInVehicle()) return player.CurrentVehicle;
-        return World.GetClosestVehicle(player.Position, 25f);
-    }
-
-    private void DeleteVehicle(int radius)
-    {
-        Ped player = Game.Player.Character;
-
-        if (radius > 0)
-        {
-            int n = 0;
-            foreach (Vehicle v in World.GetNearbyVehicles(player.Position, radius))
-            {
-                if (v == null || !v.Exists()) continue;
-                v.Delete();
-                n++;
-            }
-            GTA.UI.Notification.PostTicker("~r~Se borraron " + n + " vehículos~w~", false);
-            return;
-        }
-
-        Vehicle target = FindTargetVehicle();
-        if (target == null || !target.Exists())
-        {
-            GTA.UI.Notification.PostTicker("~y~No hay ningún vehículo cerca para borrar~w~", false);
-            return;
-        }
-
-        target.Delete();
-        GTA.UI.Notification.PostTicker("~r~¡Tu vehículo desapareció!~w~", false);
-    }
-
-    private void RemoveWheels()
-    {
-        Vehicle veh = FindTargetVehicle();
-        if (veh == null || !veh.Exists())
-        {
-            GTA.UI.Notification.PostTicker("~y~No hay ningún vehículo cerca~w~", false);
-            return;
-        }
-
-        // Solo usamos SET_VEHICLE_TYRE_BURST, que ya esta probado en este
-        // mod (lo usa tambien "El vehiculo se desarma"). Arrancar la rueda
-        // entera necesita un nativo que esta version de GTA no tiene, y
-        // Script Hook V cierra el juego si se llama uno que no existe.
-        for (int i = 0; i < 6; i++)
-        {
-            Function.Call(Hash.SET_VEHICLE_TYRE_BURST, veh, i, true, 1000f);
-        }
-
-        GTA.UI.Notification.PostTicker("~r~¡Te reventaron todas las ruedas!~w~", false);
-    }
-
-    private void Disarm(string target)
-    {
-        Ped player = Game.Player.Character;
-
-        if (string.Equals(target, "enemies", StringComparison.OrdinalIgnoreCase))
-        {
-            int n = 0;
-            foreach (Ped ped in World.GetNearbyPeds(player.Position, 80f))
-            {
-                if (ped == null || !ped.Exists() || ped == player || !ped.IsAlive) continue;
-                ped.Weapons.RemoveAll();
-                n++;
-            }
-            GTA.UI.Notification.PostTicker("~g~Desarmaste a " + n + " personas~w~", false);
-            return;
-        }
-
-        player.Weapons.RemoveAll();
-        GTA.UI.Notification.PostTicker("~r~¡Te quitaron todas las armas!~w~", false);
     }
 
     private void TeleportRandom()
@@ -1262,19 +879,6 @@ public class FiskLiveGTA : Script
                 Function.Call(Hash.FREEZE_ENTITY_POSITION, ball.Handle, false);
                 Function.Call(Hash.SET_ENTITY_COLLISION, ball.Handle, true, true);
                 Function.Call(Hash.SET_ENTITY_AS_MISSION_ENTITY, ball.Handle, true, true);
-
-                // La pelota puede caer casi encima del jugador (offset de
-                // hasta 8 unidades). Si al activar la fisica nativa queda
-                // solapada con el colisionador del jugador, el motor la
-                // empuja hacia arriba tratando de resolver esa
-                // superposicion, y eso es lo que la deja flotando a la
-                // altura del cuerpo/cabeza en vez de tocar el piso. Como
-                // el "golpe" al jugador ya lo simulamos a mano (ragdoll +
-                // dano, unas lineas mas abajo en UpdateFallingBalls), no
-                // hace falta que la fisica de la pelota choque contra el
-                // jugador para nada.
-                Function.Call(Hash.SET_ENTITY_NO_COLLISION_ENTITY, ball.Handle, player.Handle, true);
-
                 _fallingBalls.Add((ball, 0f, DateTime.Now, false, false, landingZ));
             }
         }
@@ -1298,18 +902,43 @@ public class FiskLiveGTA : Script
         "velum", "stunt", "luxor", "buzzard", "maverick", "cargoplane"
     };
 
+    // Si la lluvia ya esta activa, SUMA los segundos al horario de fin (2
+    // regalos de 20s = 40s en total). Si no esta activa, la arranca de cero.
     private void CarRain(int seconds)
     {
-        GTA.UI.Notification.PostTicker("~r~¡Lluvia de vehiculos!~w~ Durante " + seconds + "s", false);
+        bool alreadyActive = _carRainEndTime.HasValue && _carRainEndTime.Value > DateTime.Now;
 
-        const float interval = 0.6f;
-        int totalSpawns = (int)(seconds / interval);
-        if (totalSpawns < 1) totalSpawns = 1;
-
-        for (int i = 0; i < totalSpawns; i++)
+        if (alreadyActive)
         {
-            float delay = i * interval;
-            ScheduleIn(delay, SpawnOneRainVehicle);
+            _carRainEndTime = _carRainEndTime.Value.AddSeconds(seconds);
+            int remaining = (int)(_carRainEndTime.Value - DateTime.Now).TotalSeconds;
+            GTA.UI.Notification.PostTicker("~r~¡Lluvia de vehiculos extendida!~w~ +" + seconds + "s (quedan " + remaining + "s)", false);
+        }
+        else
+        {
+            _carRainEndTime = DateTime.Now.AddSeconds(seconds);
+            _nextCarRainSpawnAt = DateTime.Now; // arranca de inmediato
+            GTA.UI.Notification.PostTicker("~r~¡Lluvia de vehiculos!~w~ Durante " + seconds + "s", false);
+        }
+    }
+
+    // Se llama todos los frames mientras haya una lluvia activa: tira un
+    // vehiculo nuevo cada CarRainInterval segundos hasta llegar al horario
+    // de fin (que puede haberse extendido mientras tanto).
+    private void UpdateCarRain()
+    {
+        if (!_carRainEndTime.HasValue) return;
+
+        if (DateTime.Now >= _carRainEndTime.Value)
+        {
+            _carRainEndTime = null;
+            return;
+        }
+
+        if (DateTime.Now >= _nextCarRainSpawnAt)
+        {
+            SpawnOneRainVehicle();
+            _nextCarRainSpawnAt = DateTime.Now.AddSeconds(CarRainInterval);
         }
     }
 
@@ -1340,6 +969,155 @@ public class FiskLiveGTA : Script
         }
 
         model.MarkAsNoLongerNeeded();
+    }
+
+    // ---------- Efectos rapidos ----------
+
+    // Empujon hacia adelante. En auto suma velocidad en la direccion en que
+    // apunta el auto; a pie, un impulso mas corto. Se puede disparar muchas
+    // veces seguidas (ideal para likes).
+    private void Turbo(int power)
+    {
+        if (power <= 0) power = 25;
+        Ped player = Game.Player.Character;
+
+        if (player.IsInVehicle())
+        {
+            Vehicle veh = player.CurrentVehicle;
+            veh.Velocity = veh.Velocity + veh.ForwardVector * power;
+        }
+        else
+        {
+            player.Velocity = player.Velocity + player.ForwardVector * (power * 0.4f);
+        }
+
+        GTA.UI.Notification.PostTicker("~y~¡TURBO!~w~", false);
+    }
+
+    // Congela al jugador (o al auto, si esta manejando) por X segundos. Si ya
+    // esta congelado, SUMA el tiempo en vez de reiniciar.
+    private void Statue(int seconds)
+    {
+        if (seconds <= 0) seconds = 4;
+
+        bool alreadyActive = _statueEndTime.HasValue && _statueEndTime.Value > DateTime.Now;
+        if (alreadyActive)
+        {
+            _statueEndTime = _statueEndTime.Value.AddSeconds(seconds);
+            GTA.UI.Notification.PostTicker("~b~¡Estatua extendida!~w~ +" + seconds + "s", false);
+            return;
+        }
+
+        Ped player = Game.Player.Character;
+        Entity target = player.IsInVehicle() ? (Entity)player.CurrentVehicle : player;
+
+        _statueEntity = target;
+        Function.Call(Hash.FREEZE_ENTITY_POSITION, target.Handle, true);
+        _statueEndTime = DateTime.Now.AddSeconds(seconds);
+        GTA.UI.Notification.PostTicker("~b~¡Estatua!~w~ No te podes mover por " + seconds + "s", false);
+    }
+
+    private void UpdateStatue()
+    {
+        if (!_statueEndTime.HasValue) return;
+
+        bool expired = DateTime.Now >= _statueEndTime.Value;
+        bool entityGone = _statueEntity == null || !_statueEntity.Exists();
+        if (expired || entityGone)
+        {
+            ReleaseStatue();
+        }
+    }
+
+    private void ReleaseStatue()
+    {
+        if (_statueEntity != null && _statueEntity.Exists())
+        {
+            Function.Call(Hash.FREEZE_ENTITY_POSITION, _statueEntity.Handle, false);
+        }
+        _statueEntity = null;
+        _statueEndTime = null;
+    }
+
+    // Camara lenta por X segundos. Si ya esta activa, suma el tiempo.
+    // (El juego solo acepta velocidades entre 0 y 1, por eso no hay version
+    // "acelerada".)
+    private void SlowMotion(int seconds)
+    {
+        if (seconds <= 0) seconds = 8;
+
+        bool alreadyActive = _slowMoEndTime.HasValue && _slowMoEndTime.Value > DateTime.Now;
+        if (alreadyActive)
+        {
+            _slowMoEndTime = _slowMoEndTime.Value.AddSeconds(seconds);
+            GTA.UI.Notification.PostTicker("~p~¡Camara lenta extendida!~w~ +" + seconds + "s", false);
+            return;
+        }
+
+        Game.TimeScale = SlowMotionScale;
+        _slowMoEndTime = DateTime.Now.AddSeconds(seconds);
+        GTA.UI.Notification.PostTicker("~p~¡Camara lenta!~w~ " + seconds + "s", false);
+    }
+
+    private void UpdateSlowMotion()
+    {
+        if (!_slowMoEndTime.HasValue) return;
+
+        if (DateTime.Now >= _slowMoEndTime.Value)
+        {
+            Game.TimeScale = 1f;
+            _slowMoEndTime = null;
+        }
+    }
+
+    // Cambia la hora del dia al instante. Acepta NIGHT / DAWN / NOON /
+    // SUNSET (o en espanol: NOCHE / AMANECER / MEDIODIA / ATARDECER) o un
+    // numero de hora de 0 a 23.
+    private void SetTimeOfDay(string value)
+    {
+        string v = (value ?? "").Trim().ToUpperInvariant();
+        int hour;
+
+        switch (v)
+        {
+            case "NIGHT":
+            case "NOCHE":
+                hour = 1;
+                break;
+            case "DAWN":
+            case "AMANECER":
+                hour = 6;
+                break;
+            case "NOON":
+            case "MEDIODIA":
+                hour = 12;
+                break;
+            case "SUNSET":
+            case "ATARDECER":
+                hour = 19;
+                break;
+            default:
+                if (!int.TryParse(v, out hour))
+                {
+                    GTA.UI.Notification.PostTicker("~r~Hora no reconocida:~w~ " + value, false);
+                    return;
+                }
+                break;
+        }
+
+        hour = ((hour % 24) + 24) % 24;
+        Function.Call(Hash.SET_CLOCK_TIME, hour, 0, 0);
+        GTA.UI.Notification.PostTicker("~g~Cambio de hora:~w~ " + hour + ":00", false);
+    }
+
+    // Le suma plata al jugador. Un efecto que ayuda, para que no todo sea castigo.
+    private void MoneyRain(int amount)
+    {
+        if (amount <= 0) amount = 5000;
+        if (amount > 1000000) amount = 1000000;
+
+        Game.Player.Money += amount;
+        GTA.UI.Notification.PostTicker("~g~¡Lluvia de plata!~w~ +$" + amount, false);
     }
 
     private void CleanupRainCars()
@@ -1375,11 +1153,6 @@ public class FiskLiveGTA : Script
         // muertas.
         _activeKillerMonkeys.Clear();
 
-        // Efectos nuevos: se apagan tambien al limpiar todo.
-        _freeFallActive = false;
-        _tornadoActive = false;
-        if (_quakeActive) StopEarthquake();
-
         foreach (var entry in _activeBoulders)
         {
             if (entry.prop != null && entry.prop.Exists()) entry.prop.Delete();
@@ -1402,19 +1175,19 @@ public class FiskLiveGTA : Script
         // un marcador dibujado + fuerzas), asi que alcanza con apagarlo.
         _blackHoleActive = false;
 
-        // OJO: ya NO cancelamos las acciones programadas (_scheduledActions)
-        // ni reseteamos clima/busqueda si hay un apocalipsis en curso: si el
-        // jugador muere, el apocalipsis tiene que seguir con el tiempo que
-        // le quedaba (antes la limpieza del Chiliad lo cortaba al morir).
-        if (DateTime.Now >= _apocalypseEndsAt)
+        // Si hay un apocalipsis o una niebla en curso, los dejamos seguir
+        // su propio reloj: no cancelamos sus pulsos pendientes ni tocamos
+        // clima/busqueda, para que no se corten en seco solo porque el
+        // jugador murio en el desafio del Monte Chiliad.
+        if (!_apocalypseActive && !_blindingFogActive)
         {
+            _scheduledActions.Clear();
             Function.Call(Hash.SET_WEATHER_TYPE_NOW_PERSIST, "CLEAR");
             Function.Call(Hash.SET_PLAYER_WANTED_LEVEL, Game.Player, 0, false);
             Function.Call(Hash.SET_PLAYER_WANTED_LEVEL_NOW, Game.Player, false);
         }
-        _blindingFogActive = false;
 
-        GTA.UI.Notification.PostTicker("~b~Se limpio todo el caos~w~", false);
+        GTA.UI.Notification.PostTicker("~b~Se limpio el caos~w~", false);
     }
 
     // Mueve las pelotas gigantes hacia abajo a mano, simulando gravedad,
@@ -1438,23 +1211,27 @@ public class FiskLiveGTA : Script
             bool hitPlayer = entry.hitPlayer;
             float velocityZ = entry.velocityZ;
 
-            // Reafirmamos esto cada frame: en algunas versiones del juego
-            // SET_ENTITY_NO_COLLISION_ENTITY solo dura "este frame" y hay
-            // que repetirlo para que se mantenga durante toda la caida.
-            Function.Call(Hash.SET_ENTITY_NO_COLLISION_ENTITY, entry.prop.Handle, player.Handle, true);
-
             if (!landed)
             {
                 velocityZ -= 20f * Game.LastFrameTime; // gravedad simulada
                 Vector3 pos = entry.prop.Position;
                 float newZ = pos.Z + velocityZ * Game.LastFrameTime;
 
-                // Usamos landingZ (piso real, tomado del jugador al spawnear)
-                // en vez de volver a sondear el piso bajo la pelota: eso era
-                // lo que las dejaba colgadas arriba de postes/cercos.
-                if (newZ <= entry.landingZ + 1.0f)
+                // Medimos el piso real en la posicion X/Y de ESTA pelota
+                // puntual (mas preciso que usar la altura del jugador para
+                // todas). Si el resultado da algo raro (mucho mas alto que
+                // el jugador, senal de que pego en un cable/poste en vez
+                // del piso de verdad), usamos landingZ como respaldo.
+                OutputArgument groundZArg = new OutputArgument();
+                Function.Call<bool>(Hash.GET_GROUND_Z_FOR_3D_COORD, pos.X, pos.Y, pos.Z, groundZArg, false);
+                float groundZ = groundZArg.GetResult<float>();
+
+                bool groundLooksValid = groundZ > 0f && Math.Abs(groundZ - entry.landingZ) < 15f;
+                float effectiveFloor = groundLooksValid ? groundZ : entry.landingZ;
+
+                if (newZ <= effectiveFloor + 1.0f)
                 {
-                    newZ = entry.landingZ + 1.0f; // apoyada sobre el piso, sin incrustarse
+                    newZ = effectiveFloor + 1.0f; // apoyada sobre el piso, sin incrustarse
                     landed = true;
 
                     // Ahora que ya no esta peleando contra la gravedad,
@@ -1563,30 +1340,9 @@ public class FiskLiveGTA : Script
 
     // Combo de caos por X segundos: tormenta, busqueda maxima, y explosiones
     // + enemigos cada 4 segundos. Al terminar, todo vuelve a la normalidad.
-    // Cuando el jugador revive en medio de un apocalipsis, el juego le
-    // borra la busqueda y puede cambiar el clima: los volvemos a poner y
-    // avisamos cuanto tiempo queda.
-    private void UpdateApocalypseRespawn()
-    {
-        Ped player = Game.Player.Character;
-        bool dead = player.IsDead;
-
-        if (_apocalypseWasDead && !dead)
-        {
-            Function.Call(Hash.SET_WEATHER_TYPE_NOW_PERSIST, "THUNDER");
-            Function.Call(Hash.SET_PLAYER_WANTED_LEVEL, Game.Player, 5, false);
-            Function.Call(Hash.SET_PLAYER_WANTED_LEVEL_NOW, Game.Player, false);
-            int left = (int)Math.Ceiling((_apocalypseEndsAt - DateTime.Now).TotalSeconds);
-            GTA.UI.Notification.PostTicker("~r~El apocalipsis sigue~w~: quedan " + left + " segundos", false);
-        }
-
-        _apocalypseWasDead = dead;
-    }
-
     private void TriggerApocalypse(int seconds)
     {
-        _apocalypseEndsAt = DateTime.Now.AddSeconds(seconds);
-        _apocalypseWasDead = false;
+        _apocalypseActive = true;
         Function.Call(Hash.SET_WEATHER_TYPE_NOW_PERSIST, "THUNDER");
         Function.Call(Hash.SET_PLAYER_WANTED_LEVEL, Game.Player, 5, false);
         Function.Call(Hash.SET_PLAYER_WANTED_LEVEL_NOW, Game.Player, false);
@@ -1605,6 +1361,7 @@ public class FiskLiveGTA : Script
 
         ScheduleIn(seconds, () =>
         {
+            _apocalypseActive = false;
             Function.Call(Hash.SET_WEATHER_TYPE_NOW_PERSIST, "CLEAR");
             Function.Call(Hash.SET_PLAYER_WANTED_LEVEL, Game.Player, 0, false);
             Function.Call(Hash.SET_PLAYER_WANTED_LEVEL_NOW, Game.Player, false);
@@ -1659,14 +1416,11 @@ public class FiskLiveGTA : Script
                 // encima de la tarea de combate que le mandamos.
                 Function.Call(Hash.SET_ENTITY_AS_MISSION_ENTITY, monkey, true, true);
 
-                // OJO: NO le damos arma (cuchillo/hacha). a_c_chimp es un
-                // ped de tipo animal, sin el esqueleto de manos/agarre que
-                // tienen los humanos. Darle un arma que no puede sostener
-                // bien confunde la resolucion de la animacion de combate,
-                // y el juego cae de nuevo al comportamiento por defecto
-                // del animal (huir) - que es exactamente lo que paso aca.
-                // Si en algun momento se quiere reintentar esto, hay que
-                // probarlo aparte, no asumir que es una mejora inofensiva.
+                // Le damos un arma cuerpo a cuerpo. Sin arma, la IA de
+                // combate de un animal a veces no completa bien la
+                // animacion de ataque.
+                WeaponHash[] monkeyWeapons = { WeaponHash.Knife, WeaponHash.Hatchet };
+                monkey.Weapons.Give(monkeyWeapons[rnd.Next(monkeyWeapons.Length)], 1, true, true);
 
                 Function.Call(Hash.SET_PED_AS_ENEMY, monkey, true);
                 Function.Call(Hash.TASK_COMBAT_PED, monkey, player, 0, 16);
@@ -1905,5 +1659,11 @@ public class FiskLiveGTA : Script
     {
         _running = false;
         try { _server?.Stop(); } catch { /* ignorar */ }
+
+        // Si el mod se recarga o se cierra en medio de una camara lenta o
+        // una estatua, dejamos todo como estaba para no dejar el juego
+        // trabado en camara lenta o al personaje congelado.
+        try { Game.TimeScale = 1f; } catch { /* ignorar */ }
+        try { ReleaseStatue(); } catch { /* ignorar */ }
     }
 }
